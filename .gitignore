@@ -1,5 +1,8 @@
+#xournal++
+*.autosave*
 #pyreLSP
 *.pyre*
+
 # Editors
 .vscode/
 .idea/
