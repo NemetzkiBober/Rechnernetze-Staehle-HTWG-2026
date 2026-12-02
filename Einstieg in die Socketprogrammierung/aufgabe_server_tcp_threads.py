@@ -1,10 +1,3 @@
-# Aufgabe 3.3: TCP-Rechen-Server mit Threads (mehrere Clients) und Pipelining
-#
-#   listen(sock)   nimmt Verbindungen an, startet pro Client einen Thread
-#   receive(conn)  liest Anfragen, rechnet, antwortet (ein Thread pro Client)
-#
-# Beenden mit Strg+C.
-
 import socket
 import threading
 import numpy as np
