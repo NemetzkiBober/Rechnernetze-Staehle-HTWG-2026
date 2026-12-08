@@ -39,9 +39,10 @@ with s.create_connection((HOST, PORT), timeout=10) as sock:
     print(send_cmd(sock, "EHLO localhost"))      
     print(send_cmd(sock, "auth login"))
     #mail = input("input E-mail: ")
-    mail = "ni351plo@htwg-konstanz.de"
+    mail = "rnetin13"
     send_cmd(sock,strb64(mail))
-    pwd = getpass("Password: ")     
+    #pwd = getpass("Password: ")     
+    pwd = "GuuP9aiquohtho"
     print(send_cmd(sock, strb64(pwd)))
     print(send_cmd(sock, f"mail from: {mail}"))
     print(send_cmd(sock, f"rcpt to: {mail}"))

@@ -1,6 +1,3 @@
-# Aufgabe 3.3: TCP-Client mit Pipelining
-# Alle Anfragen mit EINEM sendall() verschicken, danach alle Antworten lesen.
-
 import socket
 import time
 from struct import pack, unpack

@@ -1,26 +1,3 @@
-# =====================================================================
-# REIHENFOLGE (über alle 4 Dateien), suche nach "Schritt X":
-#
-# TEIL A: UDP (einfacher, weil 1 Datagramm = 1 Anfrage)
-#   1      aufgabe_client_udp.py  baue_anfrage()            -> in Python-Shell testen
-#   2      aufgabe_server_udp.py  berechne()                -> in Python-Shell testen
-#   3-6    aufgabe_server_udp.py  Anfrage zerlegen, rechnen, Antwort senden
-#   7-10   aufgabe_client_udp.py  senden, Antwort empfangen, ausgeben
-#          >>> TEST: erst Server, dann Client starten <<<
-#   11     aufgabe_client_udp.py  weitere Aufgaben (SUM, PRO, MIN, MAX)
-#
-# TEIL B: TCP (Byte-Strom -> recv_exact nötig)
-#   12     aufgabe_server_tcp.py  berechne() aus UDP-Server übernehmen
-#   13     aufgabe_server_tcp.py  recv_exact()              <- der Kern!
-#   14-17  aufgabe_server_tcp.py  Kopf/Zahlen lesen, rechnen, senden
-#   18     aufgabe_client_tcp.py  recv_exact() übernehmen
-#   19-21  aufgabe_client_tcp.py  baue_anfrage() (wie UDP-Client)
-#   22-25  aufgabe_client_tcp.py  senden, Antwort lesen, ausgeben
-#          >>> TEST: erst Server, dann Client starten <<<
-#   26     aufgabe_client_tcp.py  Aufgabe mit großem N (für 3.1 / Wireshark)
-#          >>> danach: 3.1 mit Wireshark, ss und telnet <<<
-# =====================================================================
-
 import socket
 import time
 from struct import pack, unpack
