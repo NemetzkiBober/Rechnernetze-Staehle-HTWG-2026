@@ -9,7 +9,6 @@ import socket
 import threading
 
 MAX_LINE = 1024
-NUMBER = re.compile(r"[0-9]{1,5}")
 
 # Schlüsselwort -> Felder. Der Feldname bestimmt die Prüfung (siehe check_field).
 FORMATS = {
@@ -34,37 +33,77 @@ def is_nick(s):
     return re.fullmatch(r"[A-Za-z0-9_]{1,20}", s) is not None
 
 
+def is_number(raw, maximum):
+    """True, wenn raw nur aus Ziffern besteht und höchstens `maximum` ist."""
+    return raw.isascii() and raw.isdigit() and int(raw) <= maximum
+
+
+def is_ip(raw):
+    parts = raw.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not is_number(part, 255) or len(part) > 3:
+            return False
+    return True
+
+
 def check_field(name, raw):
+    """Prüft ein Feld anhand seines Namens. Ports und Anzahlen werden zu int."""
     if name == "nick":
         ok = is_nick(raw)
     elif name == "ip":
-        parts = raw.split(".")
-        ok = len(parts) == 4 and all(NUMBER.fullmatch(p) and int(p) <= 255 for p in parts)
+        ok = is_ip(raw)
     elif name == "port":
-        ok = NUMBER.fullmatch(raw) and 1 <= int(raw) <= 65535
-    elif name in ("count", "code"):
-        ok = re.fullmatch(r"[0-9]+", raw)
+        ok = is_number(raw, 65535) and int(raw) >= 1
+    elif name == "count" or name == "code":
+        ok = is_number(raw, 10**9)
     else:
-        ok = True  # text
+        ok = True          # text: alles erlaubt
+
     if not ok:
         raise BadLine(f"ungültiges Feld {name}: {raw!r}")
-    return int(raw) if name in ("port", "count") else raw
+
+    if name == "port" or name == "count":
+        return int(raw)
+    return raw
 
 
 def parse(line):
-    """'JOINED anna 1.2.3.4 5002' -> ('JOINED', {'nick': 'anna', 'ip': '1.2.3.4', 'port': 5002})"""
-    kind = line.split(" ", 1)[0]
-    if kind not in FORMATS:
-        raise BadLine(f"unbekanntes Schlüsselwort {kind!r}")
-    names = FORMATS[kind]
-    values = line.split(" ", len(names))[1:] if "text" in names else line.split(" ")[1:]
+    """Zerlegt eine Zeile in (Schlüsselwort, Felder).
+
+    Beispiel: 'JOINED anna 1.2.3.4 5002'
+           -> ('JOINED', {'nick': 'anna', 'ip': '1.2.3.4', 'port': 5002})
+    """
+    keyword = line.split(" ")[0]
+    if keyword not in FORMATS:
+        raise BadLine(f"unbekanntes Schlüsselwort {keyword!r}")
+    names = FORMATS[keyword]
+
+    # Ein text-Feld ist immer das letzte und darf Leerzeichen enthalten.
+    # Deshalb wird dann nur so oft getrennt, wie es Felder gibt.
+    if "text" in names:
+        parts = line.split(" ", len(names))
+    else:
+        parts = line.split(" ")
+    values = parts[1:]                  # ohne das Schlüsselwort
+
     if len(values) != len(names):
-        raise BadLine(f"{kind} erwartet {len(names)} Felder")
-    return kind, {n: check_field(n, v) for n, v in zip(names, values)}
+        raise BadLine(f"{keyword} erwartet {len(names)} Felder")
+
+    fields = {}
+    for i in range(len(names)):
+        fields[names[i]] = check_field(names[i], values[i])
+    return keyword, fields
 
 
-def build(kind, *values):
-    line = " ".join([kind, *map(str, values)])
+def build(keyword, *values):
+    """Baut eine Zeile, z. B. build("LEFT", "anna") -> "LEFT anna"."""
+    parts = [keyword]
+    for value in values:
+        parts.append(str(value))
+    line = " ".join(parts)
+
     if "\n" in line or len(line.encode()) > MAX_LINE:
         raise ValueError("Nachricht zu lang oder enthält einen Zeilenumbruch")
     return line
@@ -74,11 +113,16 @@ class LineConnection:
     """TCP-Socket, der ganze Zeilen liefert und thread-sicher sendet."""
 
     def __init__(self, sock):
-        self.sock, self.buffer, self.lock = sock, b"", threading.Lock()
+        self.sock = sock
+        self.buffer = b""               # empfangen, aber noch keine ganze Zeile
+        self.lock = threading.Lock()    # mehrere Threads dürfen senden
 
     def send(self, *lines):
         with self.lock:
-            self.sock.sendall(b"".join(line.encode() + b"\n" for line in lines))
+            data = b""
+            for line in lines:
+                data += line.encode() + b"\n"
+            self.sock.sendall(data)
 
     def try_send(self, *lines):
         try:
