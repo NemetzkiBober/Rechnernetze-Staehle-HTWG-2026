@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""Group-Chat-Peer (Protokoll.md).  Start: python3 peer.py --nick luca --server 100.64.0.1:5000
+# Group-Chat Peer, Protokoll siehe Protokoll.md
+# Start: python3 peer.py --nick luca --server 100.64.0.1:5000
 
-Befehle: /users  /msg <nick> <text>  /all <text>  /bye <nick>  /quit
-
-Chat-Aufbau (A will mit B chatten): A öffnet einen TCP-Port und schickt per UDP
-"CONNECT <A> <port>"; B verbindet sich dorthin und schickt "HELLO <B>"; danach MSG/BYE.
-"""
 import argparse
 import os
 import socket
@@ -15,310 +11,273 @@ import time
 
 from protocol import BadLine, LineConnection, LineTooLong, build, is_nick, parse
 
-REQUESTED, CONNECTING, CONNECTED = "angefragt", "verbinde", "verbunden"
-
-
-class Chat:
-    def __init__(self, partner, state):
-        self.partner = partner
-        self.state = state                   # REQUESTED, CONNECTING oder CONNECTED
-        self.conn = None                     # LineConnection, sobald verbunden
-        self.queue = []                      # Nachrichten vor dem Verbindungsaufbau
-        self.cancelled = threading.Event()   # eigene Anfrage abbrechen
+HELP = """Befehle:
+  /users              wer ist online
+  /msg <nick> <text>  Nachricht an einen Nutzer
+  /all <text>         Nachricht an alle (über den Server)
+  /bye <nick>         Chat beenden
+  /quit               abmelden"""
 
 
 class Peer:
-    def __init__(self, nick, server, own_ip=None):
+    def __init__(self, nick, server_addr, my_ip=None):
         self.nick = nick
-        self.users = {}                  # nick -> (ip, udp_port), kommt vom Server
-        self.chats = {}                  # nick -> Chat
+        self.users = {}           # nick -> (ip, udp_port)
+        self.chats = {}           # nick -> LineConnection, nur fertige Chats
+        self.asked = set()        # an diese Nicks haben wir CONNECT geschickt
+        self.connecting = set()   # zu diesen Nicks bauen wir gerade TCP auf
         self.lock = threading.Lock()
         self.running = True
-        self.bye = threading.Event()     # Server hat unser UNREGISTER bestätigt
+        self.got_bye = threading.Event()
+
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("0.0.0.0", 0))
-        sock = socket.create_connection(server, timeout=10)
+
+        sock = socket.create_connection(server_addr, timeout=10)
         self.server = LineConnection(sock)
-        self.ip = own_ip or sock.getsockname()[0]
+        self.my_ip = my_ip or sock.getsockname()[0]
 
-    def bg(self, target, *args):
-        threading.Thread(target=target, args=args, daemon=True).start()
+    def start_thread(self, func, *args):
+        threading.Thread(target=func, args=args, daemon=True).start()
 
-    # ---------------- Server ----------------
+    # --- Server ---
 
     def register(self):
-        # 1. REGISTER <nick> <ip> <udpport> senden
         udp_port = self.udp.getsockname()[1]
-        self.server.send(build("REGISTER", self.nick, self.ip, udp_port))
+        self.server.send(build("REGISTER", self.nick, self.my_ip, udp_port))
 
-        # 2. Antwort muss USERLIST <n> sein (sonst z. B. ERROR 409 nick in use)
-        reply = self.server.read(timeout=10)
-        if reply is None:
+        answer = self.server.read(timeout=10)
+        if answer is None:
             raise RuntimeError("Server hat die Verbindung geschlossen")
-        kind, fields = reply
+        kind, fields = answer
         if kind != "USERLIST":
-            raise RuntimeError(f"Server antwortet {kind} {fields}")
+            raise RuntimeError(f"{kind} {fields}")   # z.B. ERROR 409 nick in use
 
-        # 3. Danach kommen genau n Zeilen USER <nick> <ip> <udpport>
-        for _ in range(fields["count"]):
-            try:
-                reply = self.server.read(timeout=10)
-            except BadLine:
-                continue                       # kaputte Zeile überspringen
-            if reply is None:
-                raise RuntimeError("Server hat die Verbindung geschlossen")
-            kind, user = reply
+        for i in range(fields["count"]):
+            kind, user = self.server.read(timeout=10)
             if kind == "USER":
                 self.users[user["nick"]] = (user["ip"], user["port"])
-        print(f"Angemeldet als {self.nick}. Online: {', '.join(self.users) or 'niemand sonst'}")
-        self.bg(self.server_loop)
-        self.bg(self.udp_loop)
 
-    def server_loop(self):
-        """Läuft im Hintergrund: JOINED, LEFT, BROADCASTFROM, ERROR, BYE vom Server."""
+        others = ", ".join(self.users) or "niemand"
+        print(f"Angemeldet als {self.nick}, online: {others}")
+        self.start_thread(self.listen_server)
+        self.start_thread(self.listen_udp)
+
+    def listen_server(self):
         while True:
             try:
-                message = self.server.read()
+                msg = self.server.read()
             except BadLine:
-                continue                       # unbekannt / kaputt: ignorieren
+                continue        # unbekannte Nachrichten ignorieren
             except (LineTooLong, OSError):
                 break
-            if message is None:                # Server hat die Verbindung geschlossen
+            if msg is None:
                 break
 
-            kind, fields = message
-            if kind == "BYE":                  # Bestätigung unseres UNREGISTER
+            kind, fields = msg
+            if kind == "BYE":
                 break
             elif kind == "JOINED":
-                with self.lock:
-                    self.users[fields["nick"]] = (fields["ip"], fields["port"])
-                print(f"*** {fields['nick']} ist online")
+                self.users[fields["nick"]] = (fields["ip"], fields["port"])
+                print(f"* {fields['nick']} ist online")
             elif kind == "LEFT":
-                self.user_left(fields["nick"])
+                if self.users.pop(fields["nick"], None):
+                    print(f"* {fields['nick']} ist offline")
+                    self.end_chat(fields["nick"])
             elif kind == "BROADCASTFROM":
-                print(f"[an alle] {fields['nick']}: {fields['text']}")
+                print(f"[alle] {fields['nick']}: {fields['text']}")
             elif kind == "ERROR":
-                print(f"*** Server-Fehler {fields['code']}: {fields['text']}")
+                print(f"Fehler vom Server: {fields['code']} {fields['text']}")
 
-        self.bye.set()
-        if self.running:  # Server weg, ohne dass wir /quit getippt haben
-            print("*** Verbindung zum Server verloren, beende")
+        self.got_bye.set()
+        if self.running:
+            # Server ist weg, ohne dass wir /quit gemacht haben -> beenden
+            print("Verbindung zum Server verloren")
             os._exit(1)
 
-    def user_left(self, nick):
-        with self.lock:
-            if nick not in self.users:         # unbekannter Nick: ignorieren
-                return
-            del self.users[nick]
-        print(f"*** {nick} ist offline")
-        self.end_chat(nick, quiet=True)        # laufenden Chat mit ihm schließen
-
     def quit(self):
-        for partner in list(self.chats):
-            self.end_chat(partner, quiet=True)
         self.running = False
+        for nick in list(self.chats):
+            self.end_chat(nick)
         self.server.try_send("UNREGISTER")
-        self.bye.wait(2)  # Server bestätigt mit BYE
+        self.got_bye.wait(2)
         self.server.close()
 
-    # ---------------- Wir sind A: CONNECT senden, auf HELLO warten ----------------
+    # --- Chat aufbauen: wir sind A ---
 
-    def send_msg(self, partner, text):
-        with self.lock:
-            if partner not in self.users:
-                print(f"*** {partner} ist nicht angemeldet")
-                return
-            chat = self.chats.get(partner)
-            if chat is None:                   # noch kein Chat: Anfrage starten
-                chat = Chat(partner, REQUESTED)
-                self.chats[partner] = chat
-                self.bg(self.request, chat)
-            if chat.state != CONNECTED:        # später senden, wenn verbunden
-                chat.queue.append(text)
-                return
-        chat.conn.try_send(build("MSG", text))
-
-    def request(self, chat):
+    def open_chat(self, partner):
+        """Schickt CONNECT (max. 3x, je 1 s warten) und wartet auf HELLO.
+        Gibt True zurück, wenn der Chat steht."""
         listener = socket.create_server(("0.0.0.0", 0))
         listener.settimeout(0.2)
-        connect = build("CONNECT", self.nick, listener.getsockname()[1]).encode()
-        for attempt in range(3):  # höchstens 3 Versuche im Abstand von 1 s
-            address = self.users.get(chat.partner)
-            if address is None:      # Partner hat sich inzwischen abgemeldet
-                break
-            self.udp.sendto(connect, address)
-            deadline = time.monotonic() + 1
-            while time.monotonic() < deadline and not chat.cancelled.is_set():
-                try:
-                    conn = LineConnection(listener.accept()[0])
-                except socket.timeout:
-                    continue
-                if self.hello_ok(conn, chat.partner):
-                    listener.close()
-                    self.connected(chat, conn)
-                    return
-            if chat.cancelled.is_set():    # Partner verbindet sich selbst / /bye
-                listener.close()
-                return
-        listener.close()
-        print(f"*** {chat.partner} antwortet nicht, Chat nicht aufgebaut")
-        self.forget(chat)
+        tcp_port = listener.getsockname()[1]
+        self.asked.add(partner)
 
-    def hello_ok(self, conn, partner):
-        """Erste Zeile muss innerhalb von 5 s "HELLO <partner>" sein, sonst schließen."""
         try:
-            message = conn.read(timeout=5)
-            if message is not None:
-                kind, fields = message
-                if kind == "HELLO" and fields["nick"] == partner:
-                    conn.sock.settimeout(None)
-                    return True
+            for attempt in range(3):
+                if partner not in self.users:
+                    return False
+                request = build("CONNECT", self.nick, tcp_port)
+                self.udp.sendto(request.encode(), self.users[partner])
+
+                end = time.monotonic() + 1
+                while time.monotonic() < end:
+                    # haben gleichzeitig angefragt und der andere hat verbunden
+                    if partner in self.chats:
+                        return True
+                    try:
+                        sock, addr = listener.accept()
+                    except socket.timeout:
+                        continue
+                    conn = LineConnection(sock)
+                    if self.check_hello(conn, partner):
+                        self.chat_started(partner, conn)
+                        return True
+
+            print(f"{partner} antwortet nicht")
+            return partner in self.chats
+        finally:
+            self.asked.discard(partner)
+            listener.close()
+
+    def check_hello(self, conn, partner):
+        # erste Zeile muss innerhalb von 5 s "HELLO <partner>" sein
+        try:
+            msg = conn.read(timeout=5)
+            if msg == ("HELLO", {"nick": partner}):
+                conn.sock.settimeout(None)
+                return True
         except (BadLine, LineTooLong, OSError):
             pass
         conn.close()
         return False
 
-    # ---------------- Wir sind B: CONNECT empfangen, zu A verbinden ----------------
+    # --- Chat aufbauen: wir sind B ---
 
-    def udp_loop(self):
+    def listen_udp(self):
         while self.running:
             try:
                 data = self.udp.recv(2048)
-                kind, fields = parse(data.decode("utf-8").rstrip("\r\n"))
+                kind, fields = parse(data.decode().strip())
             except (BadLine, UnicodeDecodeError, OSError):
-                continue                       # ungültige Datagramme still verwerfen
+                continue        # kaputte Pakete einfach verwerfen
             if kind == "CONNECT":
-                self.on_connect(fields["nick"], fields["port"])
+                self.got_connect(fields["nick"], fields["port"])
 
-    def on_connect(self, partner, tcp_port):
+    def got_connect(self, partner, tcp_port):
         with self.lock:
-            if partner not in self.users:      # unbekannter Absender: ignorieren
+            if partner not in self.users:
                 return
-            chat = self.chats.get(partner)
+            if partner in self.chats or partner in self.connecting:
+                return      # doppeltes CONNECT
+            if partner in self.asked and self.nick < partner:
+                return      # beide gleichzeitig: nur der groessere Nick verbindet sich
+            self.connecting.add(partner)
 
-            if chat is None:
-                chat = Chat(partner, CONNECTING)
-                self.chats[partner] = chat
-            elif chat.state != REQUESTED:
-                return                         # Duplikat oder Session besteht schon
-            elif self.nick < partner:
-                return                         # beide fragen gleichzeitig: der kleinere Nick wartet
-            else:
-                chat.cancelled.set()           # wir sind größer: eigene Anfrage abbrechen
-                chat.state = CONNECTING
+        ip = self.users[partner][0]
+        self.start_thread(self.connect_to, partner, ip, tcp_port)
 
-            ip = self.users[partner][0]        # IP von A aus der Nutzerliste
-        self.bg(self.connect_to, chat, ip, tcp_port)
-
-    def connect_to(self, chat, ip, port):
+    def connect_to(self, partner, ip, tcp_port):
         try:
-            conn = LineConnection(socket.create_connection((ip, port), timeout=3))
-            conn.sock.settimeout(None)
+            sock = socket.create_connection((ip, tcp_port), timeout=3)
+            sock.settimeout(None)
+            conn = LineConnection(sock)
             conn.send(build("HELLO", self.nick))
+            self.chat_started(partner, conn)
         except OSError:
-            self.forget(chat)          # A merkt das an seinen Wiederholungen
+            pass            # A merkt das selbst und probiert es nochmal
+        finally:
+            self.connecting.discard(partner)
+
+    # --- laufender Chat ---
+
+    def chat_started(self, partner, conn):
+        self.chats[partner] = conn
+        print(f"* Chat mit {partner} gestartet")
+        self.start_thread(self.listen_chat, partner, conn)
+
+    def listen_chat(self, partner, conn):
+        while True:
+            try:
+                msg = conn.read()
+            except BadLine:
+                continue
+            except (LineTooLong, OSError):
+                break
+            if msg is None or msg[0] == "BYE":
+                break
+            if msg[0] == "MSG":
+                print(f"{partner}: {msg[1]['text']}")
+
+        conn.close()
+        if self.chats.get(partner) is conn:
+            del self.chats[partner]
+            print(f"* Chat mit {partner} beendet")
+
+    def send_msg(self, partner, text):
+        if partner not in self.users:
+            print(f"{partner} ist nicht online")
             return
-        self.connected(chat, conn)
+        if partner not in self.chats and not self.open_chat(partner):
+            return
+        self.chats[partner].try_send(build("MSG", text))
 
-    # ---------------- Chat (A und B gleich) ----------------
-
-    def connected(self, chat, conn):
-        with self.lock:
-            if self.chats.get(chat.partner) is not chat:   # inzwischen abgebrochen
-                conn.close()
-                return
-            chat.conn = conn
-            chat.state = CONNECTED
-            queue = chat.queue
-            chat.queue = []
-        print(f"*** Chat mit {chat.partner} verbunden")
-        self.bg(self.chat_loop, chat)
-        if queue:
-            time.sleep(0.2)  # HELLO und erste MSG nicht im selben TCP-Segment
-        for text in queue:
-            conn.try_send(build("MSG", text))
-
-    def chat_loop(self, chat):
-        try:
-            while True:
-                try:
-                    message = chat.conn.read()
-                except BadLine:
-                    continue                   # unbekannt / kaputt: ignorieren
-                if message is None:            # Verbindung abgebrochen
-                    break
-                kind, fields = message
-                if kind == "BYE":
-                    break
-                if kind == "MSG":
-                    print(f"{chat.partner}: {fields['text']}")
-        except (LineTooLong, OSError):
-            pass
-        chat.conn.close()
-        if self.forget(chat):
-            print(f"*** Chat mit {chat.partner} beendet")
-
-    def end_chat(self, partner, quiet=False):
-        with self.lock:
-            chat = self.chats.pop(partner, None)
-        if chat and chat.state == CONNECTED:
-            chat.conn.try_send("BYE")
-            chat.conn.close()
-            print(f"*** Chat mit {partner} beendet")
-        else:
-            if chat:
-                chat.cancelled.set()
-            if not quiet:
-                print(f"*** kein Chat mit {partner}")
-
-    def forget(self, chat):
-        with self.lock:
-            if self.chats.get(chat.partner) is chat:
-                del self.chats[chat.partner]
-                return True
-        return False
+    def end_chat(self, partner):
+        conn = self.chats.pop(partner, None)
+        if conn:
+            conn.try_send("BYE")
+            conn.close()
+            print(f"* Chat mit {partner} beendet")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Group-Chat-Peer")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--nick", required=True)
     parser.add_argument("--server", default="127.0.0.1:5000", help="host:port")
-    parser.add_argument("--ip", help="eigene IP für andere Peers (Standard: automatisch)")
+    parser.add_argument("--ip", help="eigene IP, falls die automatische nicht passt")
     args = parser.parse_args()
+
     if not is_nick(args.nick):
-        sys.exit("Nickname: 1-20 Zeichen aus A-Z a-z 0-9 _")
-    host, _, port = args.server.rpartition(":")
+        sys.exit("Nick: 1-20 Zeichen, nur A-Z a-z 0-9 _")
+    host, port = args.server.rsplit(":", 1)
+
     try:
         peer = Peer(args.nick, (host, int(port)), args.ip)
         peer.register()
-    except (OSError, RuntimeError, BadLine) as error:
-        sys.exit(f"Anmeldung fehlgeschlagen: {error}")
+    except (OSError, RuntimeError, BadLine, TypeError) as e:
+        sys.exit(f"Anmeldung fehlgeschlagen: {e}")
+    print(HELP)
 
     try:
         for line in sys.stdin:
-            cmd, _, rest = line.strip().partition(" ")
-            target, _, text = rest.partition(" ")
-            if cmd == "/quit":
+            line = line.strip()
+            if line == "/quit":
                 break
-            elif cmd in ("/msg", "/all") and len(rest.encode()) > 1000:
-                print("*** Nachricht zu lang")
-            elif cmd == "/users":
-                for nick, (ip, port) in sorted(peer.users.items()):
-                    chat = peer.chats.get(nick)
-                    state = chat.state if chat else ""
-                    print(f"  {nick:20} {ip}:{port}  {state}")
-            elif cmd == "/msg" and text:
-                peer.send_msg(target, text)
-            elif cmd == "/all" and rest:
-                peer.server.send(build("BROADCAST", rest))
-            elif cmd == "/bye" and rest:
-                peer.end_chat(rest)
-            elif cmd:
-                print(__doc__)
+            try:
+                run_command(peer, line)
+            except ValueError:
+                print("Nachricht zu lang")
     except KeyboardInterrupt:
         pass
     peer.quit()
-    print("Abgemeldet.")
+
+
+def run_command(peer, line):
+    words = line.split(" ", 2)
+    cmd = words[0]
+
+    if cmd == "/users":
+        for nick, (ip, udp_port) in peer.users.items():
+            status = "(Chat offen)" if nick in peer.chats else ""
+            print(f"  {nick} {ip}:{udp_port} {status}")
+    elif cmd == "/msg" and len(words) == 3:
+        peer.send_msg(words[1], words[2])
+    elif cmd == "/all" and len(words) >= 2:
+        peer.server.try_send(build("BROADCAST", line[5:]))
+    elif cmd == "/bye" and len(words) == 2:
+        peer.end_chat(words[1])
+    elif cmd:
+        print(HELP)
 
 
 if __name__ == "__main__":

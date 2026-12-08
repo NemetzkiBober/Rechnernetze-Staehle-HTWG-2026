@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Group-Chat-Server (Protokoll.md, Abschnitt 1).  Start: python3 server.py --port 5000"""
+# Group-Chat Server, Protokoll siehe Protokoll.md
+# Start: python3 server.py --port 5000
+
 import argparse
 import socket
 import threading
@@ -13,8 +15,6 @@ def log(text):
 
 
 class User:
-    """Ein angemeldeter Nutzer und seine TCP-Verbindung zum Server."""
-
     def __init__(self, nick, ip, udp_port, conn):
         self.nick = nick
         self.ip = ip
@@ -24,96 +24,73 @@ class User:
 
 class ChatServer:
     def __init__(self):
-        self.users = {}               # nick -> User
-        self.lock = threading.Lock()  # jeder Client läuft in einem eigenen Thread
+        self.users = {}     # nick -> User
+        self.lock = threading.Lock()
 
     def all_users(self):
         with self.lock:
             return list(self.users.values())
 
-    # ------------------------------------------------------------------
-    # Ablauf pro Client: anmelden, Nachrichten bearbeiten, abmelden
-    # ------------------------------------------------------------------
-
-    def handle(self, sock, address):
+    def handle_client(self, sock, addr):
         conn = LineConnection(sock)
         user = None
         try:
             user = self.register(conn)
-            if user is not None:
+            if user:
                 self.serve(user)
         except LineTooLong:
             conn.try_send(build("ERROR", 413, "too long"))
         except socket.timeout:
-            log(f"! {address[0]}: kein REGISTER innerhalb von 10 s")
+            log(f"{addr[0]} hat in 10 s kein REGISTER geschickt")
         except OSError:
             pass
         finally:
             conn.close()
-            if user is not None:
+            if user:
                 self.remove(user)
 
-    # ------------------------------------------------------------------
-    # Anmelden
-    # ------------------------------------------------------------------
-
     def register(self, conn):
-        """Liest die erste Zeile und meldet den Client an.
-        Gibt den neuen User zurück, oder None, wenn die Anmeldung scheitert."""
         line = conn.read_line(timeout=10)
         if line is None:
             return None
 
-        # 1. Die erste Nachricht muss REGISTER sein
-        keyword = line.split(" ")[0]
-        if keyword != "REGISTER":
+        if line.split(" ")[0] != "REGISTER":
             conn.try_send(build("ERROR", 401, "not registered"))
             return None
 
-        # 2. REGISTER muss richtig aufgebaut sein (Nick, IP, Port)
         try:
             kind, fields = parse(line)
         except BadLine:
             conn.try_send(build("ERROR", 400, "bad request"))
             return None
-        new_user = User(fields["nick"], fields["ip"], fields["port"], conn)
+        user = User(fields["nick"], fields["ip"], fields["port"], conn)
 
-        # 3. Nick prüfen und Nutzer eintragen. Das passiert unter dem Lock,
-        #    damit niemand dazwischen JOINED oder LEFT an den neuen Nutzer schickt.
+        # alles unter dem Lock, sonst koennte der neue User ein JOINED/LEFT
+        # bekommen bevor seine USERLIST fertig ist
         with self.lock:
-            if new_user.nick in self.users:
+            if user.nick in self.users:
                 conn.try_send(build("ERROR", 409, "nick in use"))
                 return None
 
             others = list(self.users.values())
-            self.send_userlist(new_user, others)
-            self.announce_join(new_user, others)
-            self.users[new_user.nick] = new_user
+            self.send_userlist(user, others)
+            for other in others:
+                other.conn.try_send(build("JOINED", user.nick, user.ip, user.udp_port))
+            self.users[user.nick] = user
 
-        log(f"+ {new_user.nick} angemeldet ({new_user.ip}, UDP {new_user.udp_port})")
-        return new_user
+        log(f"{user.nick} angemeldet ({user.ip}, UDP {user.udp_port})")
+        return user
 
-    def send_userlist(self, new_user, others):
-        """Antwort an den neuen Nutzer: USERLIST <n>, danach n Zeilen USER."""
+    def send_userlist(self, user, others):
         lines = [build("USERLIST", len(others))]
         for other in others:
             lines.append(build("USER", other.nick, other.ip, other.udp_port))
-        new_user.conn.send(*lines)
-
-    def announce_join(self, new_user, others):
-        """Alle anderen erfahren: JOINED <nick> <ip> <udpport>."""
-        joined = build("JOINED", new_user.nick, new_user.ip, new_user.udp_port)
-        for other in others:
-            other.conn.try_send(joined)
-
-    # ------------------------------------------------------------------
-    # Angemeldet: BROADCAST und UNREGISTER bearbeiten
-    # ------------------------------------------------------------------
+        user.conn.send(*lines)
 
     def serve(self, user):
         while True:
             line = user.conn.read_line()
-            if line is None:              # Verbindung ohne UNREGISTER beendet
+            if line is None:
                 return
 
             try:
@@ -122,23 +99,16 @@ class ChatServer:
                 kind = None
 
             if kind == "BROADCAST":
-                self.broadcast(user, fields["text"])
+                log(f"Broadcast von {user.nick}: {fields['text']}")
+                msg = build("BROADCASTFROM", user.nick, fields["text"])
+                for u in self.all_users():
+                    u.conn.try_send(msg)
             elif kind == "UNREGISTER":
                 user.conn.try_send("BYE")
                 return
             else:
-                # unbekannt, kaputt oder zweites REGISTER: Verbindung bleibt offen
+                # Verbindung bleibt hier offen (so in Protokoll.md festgelegt)
                 user.conn.try_send(build("ERROR", 400, "bad request"))
-
-    def broadcast(self, sender, text):
-        log(f"  Broadcast von {sender.nick}: {text!r}")
-        message = build("BROADCASTFROM", sender.nick, text)
-        for user in self.all_users():     # auch an den Absender selbst
-            user.conn.try_send(message)
-
-    # ------------------------------------------------------------------
-    # Abmelden (UNREGISTER oder Verbindung weg)
-    # ------------------------------------------------------------------
 
     def remove(self, user):
         with self.lock:
@@ -146,23 +116,24 @@ class ChatServer:
                 return
             del self.users[user.nick]
 
-        log(f"- {user.nick} abgemeldet")
-        left = build("LEFT", user.nick)
+        log(f"{user.nick} abgemeldet")
         for other in self.all_users():
-            other.conn.try_send(left)
+            other.conn.try_send(build("LEFT", user.nick))
 
     def run(self, port):
         listener = socket.create_server(("0.0.0.0", port))
         log(f"Server läuft auf Port {port}")
         while True:
-            sock, address = listener.accept()
-            threading.Thread(target=self.handle, args=(sock, address), daemon=True).start()
+            sock, addr = listener.accept()
+            t = threading.Thread(target=self.handle_client, args=(sock, addr), daemon=True)
+            t.start()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Group-Chat-Server")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=5000)
+    args = parser.parse_args()
     try:
-        ChatServer().run(parser.parse_args().port)
+        ChatServer().run(args.port)
     except KeyboardInterrupt:
-        log("Server beendet")
+        print()
